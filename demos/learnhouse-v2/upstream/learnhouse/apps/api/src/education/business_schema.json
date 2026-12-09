@@ -3195,6 +3195,9 @@
               "self_report"
             ]
           },
+          "summary": {
+            "type": "object"
+          },
           "summary_text": {
             "type": "string"
           },
@@ -3212,6 +3215,20 @@
           "observed_at": {
             "type": "string",
             "format": "date-time"
+          },
+          "submission_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "problem_title": {
+            "type": "string"
           },
           "content_access": {
             "type": "string",
@@ -3333,6 +3350,17 @@
             "type": "integer",
             "minimum": 0
           },
+          "previous_version_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "method_kind": {
             "anyOf": [
               {
@@ -3392,6 +3420,27 @@
             "items": {
               "$ref": "#/components/schemas/EvidenceSummary"
             }
+          },
+          "concept_summaries": {
+            "type": "object"
+          },
+          "exposed_issues": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "observations": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "statistics": {
+            "type": "object"
+          },
+          "research_status": {
+            "type": "string"
           },
           "etag": {
             "type": "string",

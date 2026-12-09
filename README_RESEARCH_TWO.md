@@ -36,7 +36,11 @@
 * `profiling/synthetic_sequence.py`：3 种典型教学时序场景生成器，显式打标 `synthetic_demo_data`。
 * `profiling/adapter.py` **[增强]**：上下游交付与页面适配层，新增直接面向持久化仓库的 `export_profile_for_recommendation_from_store()`、`export_evidence_for_evaluation_from_store()`、`get_learning_state_for_s08_from_store()`、`get_class_learning_summary_for_t11_from_store()`。
 * `profiling/__init__.py`：通过惰性加载机制对外导出核心 API 与持久化接口，避免循环导入。
-* `demos/learnhouse-v2/integration/profiling_bridge.py` **[新增]**：V2 PostgreSQL `ea` 桥接适配器，实现 `ea` 业务行到标准领域事件的构造与参数化持久化写入。
+* `demos/learnhouse-v2/integration/profiling_bridge.py`：V2 PostgreSQL `ea` 桥接适配器，实现 `ea` 业务行到标准领域事件的构造与参数化持久化写入。
+* `demos/learnhouse-v2/integration/profiling_runner.py` **[新增]**：V2 在线 Java `code_text` 作答与生效评分画像接入器，负责受支持题型过滤（客观题等其他题型安全忽略）、证据与逐题观察转换、`exposed_issues` 按题暴露问题归因、可控离线联调模式（`fixture`）与真实模型受控执行模式（`execute`）编排。
+* `demos/learnhouse-v2/integration/research_adapter.py` **[增强]**：为 `profile` 与 `update` 扩展 `mode="fixture"` 隔离校验，新增公共产物完整性校验读取 `read_profile()` / `read_update()`。
+* `demos/learnhouse-v2/upstream/learnhouse/apps/api/src/education/business.py` 与 `business_schema.json` **[增强]**：在 `project_grade()` 内接入在线 `research_prototype` 路径（未配置研究开关时保持 `rule_statistics` 兼容），实现同键事件幂等守卫与教师改分后基于有效成绩集洁净重建；在 `learning_state()` 内向前端与下游输出 `concept_summaries`、`exposed_issues`、`observations`，并严格执行 `evidence.read` 脱敏保护。
+* `demos/learnhouse-v2/upstream/learnhouse/apps/web/components/education/EducationApp.tsx` **[增强]**：新增在线研究画像版本横幅、`v{version}` 版本延续提示、知识点观察计数摘要以及「暴露问题定位（按题溯源）」交互卡片（支持点击 `查看依据` 调取 `/api/v1/education/evidence/{id}/content`）。
 
 ### B. 独立 CLI 命令行入口
 * `manage_profile_store.py` **[新增]**：持久化仓库命令行管理工具，支持 `--event-file` 摄入真实事件、`--history` 查看完整版本谱系及 `--rebuild` 显式重建。
@@ -45,34 +49,111 @@
 * `webapp/commands.py`：将 `reconstruct`、`sequence` 与 `profile_store` 注册进本地 Web 工作台调度元数据。
 
 ### C. 自动化测试文件
-* `tests/test_profile_persistence.py` **[新增]**：覆盖真实事件摄入、来源隔离、非代码题型诚实处理、SQLite 版本链持久性、幂等重放、CAS 冲突、`partial` 失败保护、改分撤权全闭环阻断推荐及 V2 `ea` 离线桥接验证（10 项测试）。
+* `demos/learnhouse-v2/integration/tests/test_profiling_runner.py` **[新增]**：覆盖 V2 Java `code_text` 过滤、第 1 轮建版 → 重复事件幂等 → 第 2 轮增量更新 → 教师改分洁净重建、权限受限脱敏以及 OpenAPI `LearningStateView` Schema 合规校验（4 项测试）。
+* `tests/test_profile_persistence.py`：覆盖真实事件摄入、来源隔离、非代码题型诚实处理、SQLite 版本链持久性、幂等重放、CAS 冲突、`partial` 失败保护、改分撤权全闭环阻断推荐及 V2 `ea` 离线桥接验证（10 项测试）。
 * `tests/test_research_two.py`：研究二基础契约、失效重建、时序轨迹推断及适配器测试套件（11 项测试）。
 
 ### D. 数据与契约规范文档
-* `docs/research-content-2-contract.md`：详细的接口字段定义、真实事件接入与版本链持久化 Schema 规范、上下游交接契约与验收记录。
+* `demos/learnhouse-v2/deliverables/03-demo/research-profiling-recommendation-handoff.md` **[新增]**：研究二（学情画像）与研究三（推荐 C）面向本周联调的字段、版本失效联动与依据回查对齐契约。
+* `docs/research-content-2-contract.md`：详细的接口字段定义、真实事件接入与版本链持久化 Schema 规范、V2 在线 Java 闭环规则、上下游交接契约与验收记录。
+* `docs/reference-code.md`：核心参考论文（*Embracing Imperfection*, ACL 2025）与相关工作登记、选型理由、优劣分析及本项目改造边界。
 * `README_RESEARCH_TWO.md`：本说明文档。
 
 ---
 
 ## 3. 运行与测试说明
 
-### 3.1 运行研究二全部专项测试（无模型消耗）
+### 3.1 运行 V2 在线画像集成测试与研究二专项测试（零外部网络/模型消耗）
 在项目根目录运行：
+```powershell
+$env:PYTHONPATH='demos/learnhouse-v2/integration;.'
+python -B -m unittest demos/learnhouse-v2/integration/tests/test_profiling_runner.py -v
+python -B -m unittest tests.test_profile_persistence tests.test_research_two -v
+```
+**预期输出**：`test_profiling_runner.py` 4 项通过；研究二专项测试 `21 tests OK`。
+
+### 3.2 WSL2（Ubuntu）单机完整环境与 V2 实库演示验证（无需另一台电脑）
+Windows 本机测试仅能覆盖 Python 单元测试；**PostgreSQL 14 触发器（`immutable_fact`、`ea.validate_profile()`）、行级锁及 Next.js 网页完整联调**需在当前同一台电脑的 WSL2（Ubuntu）中完成（无需购买或准备第二台电脑，也不要求配置付费大模型 Key）。
+
+#### 步骤 1：在 Windows 确认并进入 WSL2（Ubuntu）
+在 Windows PowerShell 运行以下命令确认已存在版本为 `2` 的 `Ubuntu`：
+```powershell
+wsl --list --verbose
+```
+* 若尚未安装 Ubuntu，在管理员 PowerShell 中运行 `wsl --install -d Ubuntu` 并按提示重启。
+* 确认就绪后打开 Ubuntu 终端（或运行 `wsl -d Ubuntu`）。建议将项目目录复制到 Ubuntu 主目录运行，以避免跨盘文件读写导致前端编译极慢：
+  ```bash
+  cp -r /mnt/c/Users/<你的用户名>/Desktop/毕设/education-agent-main ~/education-agent-main
+  cd ~/education-agent-main/demos/learnhouse-v2
+  ```
+
+#### 步骤 2：准备 WSL2 依赖与独立测试库（仅首次需要）
+参照 `demos/learnhouse-v2/RUN_LOCAL.md`，确认 Ubuntu 内已具备 `Node >= 20.9`（实测 `20.19.5`）、`Bun 1.4.4`、`uv`、`Python 3.14.7`、`PostgreSQL 14+`（需启用 `pgvector` 扩展 `CREATE EXTENSION vector;`）与 `Redis`：
+1. 安装后端依赖：
+   ```bash
+   mkdir -p .runtime
+   UV_PROJECT_ENVIRONMENT="$PWD/.runtime/api-venv" uv sync --project upstream/learnhouse/apps/api --frozen --no-dev --no-install-project --python 3.14.7
+   uv pip install --python .runtime/api-venv/bin/python -r requirements-demo.txt
+   ```
+2. 安装前端依赖（`node_modules` 体积较大，仅保留在 WSL2 本地目录）：
+   ```bash
+   (cd upstream/learnhouse/apps/web && bun install --frozen-lockfile)
+   ```
+3. 准备专用空库 `learnhouse_v2_demo`（开启 `vector` 扩展），随后交互式配置连接串与初始化演示数据：
+   ```bash
+   python scripts/configure_demo.py
+   .runtime/api-venv/bin/python scripts/prepare_demo.py
+   ```
+   初始化完成后，演示账号（`teacher_a`、`student_a` 等）及课程 ID 保存在 `.runtime/demo-accounts.local.json`。
+
+#### 步骤 3：配置研究二开关、启动 V2 服务并校验基线
+从 `.runtime/demo-accounts.local.json` 读取 `objects.courses[0].id`（通常为 `1`）：
+* **方式 A（推荐优先使用：离线可控联调模式，无需大模型 API Key）**：
+  ```bash
+  export EA_PROFILING_FIXTURE_COURSE_ID=1
+  export EA_PROFILING_STORAGE_DIR="$PWD/.runtime/profiling-state"
+  ```
+* **方式 B（可选最终抽检：接入真实私有大模型配置）**：
+  ```bash
+  unset EA_PROFILING_FIXTURE_COURSE_ID
+  export EA_PROFILING_ENV_FILE="/绝对路径/to/.env"
+  ```
+  *（注：未设置上述环境变量的课程保持原 `rule_statistics` 确定性统计逻辑。）*
+
+随后在 `demos/learnhouse-v2` 目录执行环境体检、启动前后端服务并跑通基线验收脚本：
 ```bash
-python -m unittest tests.test_profile_persistence tests.test_research_two -v
-```
-**预期输出**：
-```text
-Ran 21 tests in <1s
-
-OK
+python scripts/local_demo.py doctor
+python scripts/local_demo.py start
+.runtime/api-venv/bin/python scripts/test_v2_demo.py
 ```
 
-### 3.2 运行系统基线回归测试（全部 23 个跟踪测试模块）
+#### 步骤 4：单机双窗口浏览器端到端实操验收
+无需第二台设备，在 Windows 桌面浏览器中**用普通窗口登录教师 A**、**按 `Ctrl+Shift+N` 打开无痕窗口登录学生 A**，同时访问 `http://localhost:3300/education/login`（账号密码见 `.runtime/demo-accounts.local.json`）：
+1. **第 1 轮作答（暴露问题 → `v1`）**：
+   * 教师 A 给 A 班布置一道绑定知识点 `java.condition`、题型为 `code_text`（Java）的编程练习；
+   * 学生 A 提交漏写边界等号的代码（例如 `if (t > 30)` 未处理 `t == 30`）；教师 A 批改给 `60/100` 并保存生效；
+   * **核验点**：打开学生 A 的「学习状态（S08）」页面，确认顶部显示**在线研究画像（版本 v1）**、状态为 `bad`（`问题 1`），下方出现 **「暴露问题定位（按题溯源）」** 列表；点击 **「查看依据」**，应能弹窗核对第 1 题原题、学生代码与 60 分生效评分。
+2. **第 2 轮作答（巩固修复 → 增量 `v2`）**：
+   * 教师 A 布置第 2 道边界巩固题，学生 A 使用 `>=` 写对边界并获得 `100/100` 生效；
+   * **核验点**：刷新 S08 页面，确认版本递增为 **v2（已衔接上一版本）**、观察计数为 **正向 1 · 问题 1**、知识点状态转为 `conflict`。
+3. **教师改分重建（彻底清理旧误判 → `v3`）**：
+   * 教师 A 回到第 1 轮答卷执行**成绩修订**，改为 `100/100` 生效（`revision=2`）；
+   * **核验点**：刷新 S08 页面，确认顶部显示 **版本 v3 · 改分后已重建**、观察计数变为 **正向 2 · 问题 0**、状态转为 `good`，且旧「暴露问题定位」列表清空。
+4. **非目标题型隔离核验**：
+   * 布置并批改一道 `boolean` 客观题或未绑定 Java 知识点的题目，确认系统安全退回统计投影，不报错也不伪造代码分析。
+
+#### 步骤 5：PostgreSQL 实库核对、接口抓包与停止服务
+1. **数据库审计链路核对**：在 `learnhouse_v2_demo` 中查询 `ea.profile_version` 与 `ea.evidence_event`，确认 `v1 → v2 → v3` 均以只增不改的方式完整保留（`previous_version_id` 首尾相连、`trigger_type` 依次为 `grade_effective`/`grade_corrected`），旧行未被更新或删除。
+2. **下游交接接口核对**：在浏览器 F12 网络面板检查 `GET /api/v1/education/courses/{course_id}/students/{student_id}/learning-state` 响应中 `profile_version_id`、`version`、`concept_summaries`、`exposed_issues[]` 是否就绪，并确认点击「查看依据」能成功请求 `GET /api/v1/education/evidence/{evidence_id}/content`。
+3. **停止服务（保留数据库历史）**：
+   ```bash
+   python scripts/local_demo.py stop
+   ```
+
+### 3.3 运行系统基线回归测试
 在项目根目录运行（PowerShell 示例）：
 ```powershell
-$env:PYTHONPATH='.;tests'
-python -m unittest test_api_client test_business_cache test_current_contract test_generation test_java5_batch test_java5_continue test_java5_data test_local_java test_model_routing test_profile_persistence test_profile_update test_question_usage test_recommendation test_recommendation_comparison test_recommendation_runner test_recommendation_sweep test_relation_review test_reliable_runs test_research_two test_student_execution test_student_profile test_submissions test_workbench
+python -B -m unittest discover tests
 ```
 **实测结果**：
 ```text
@@ -81,7 +162,7 @@ Ran 197 tests in ~23s
 OK (skipped=1)
 ```
 
-### 3.3 命令行接入真实事件与查询版本链
+### 3.4 命令行接入真实事件与查询版本链
 1. 将一条真实学习事件 JSON 摄入持久化仓库并生成/更新画像版本（默认无模型消耗、执行确定性投影）：
    ```bash
    python manage_profile_store.py --db "runs/profile_store.sqlite3" --course "java_basics" --student "stu_01" --event-file "path/to/event.json"
@@ -95,7 +176,7 @@ OK (skipped=1)
    python manage_profile_store.py --db "runs/profile_store.sqlite3" --course "java_basics" --student "stu_01" --rebuild --reason "教师复核改分重建"
    ```
 
-### 3.4 命令行运行动态时序生成与单次重建预览
+### 3.5 命令行运行动态时序生成与单次重建预览
 1. 生成 3 组标准合成时序数据集：
    ```bash
    python run_sequence.py --generate-synthetic

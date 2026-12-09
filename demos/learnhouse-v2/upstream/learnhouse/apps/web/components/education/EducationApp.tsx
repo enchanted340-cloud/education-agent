@@ -2555,35 +2555,48 @@ function LearningState({
       {(d) => (
         <div className="edu-stack">
           <Notice>
-            当前显示课程记录统计，不代表 AI
-            研究画像。没有证据的知识点保持“证据不足”。
+            {d.method_kind === 'research_prototype'
+              ? `当前显示在线研究画像（版本 v${d.version}${d.trigger_type === 'grade_corrected' ? ' · 改分后已重建' : ''}，${d.capability_status === 'connected' ? '模型响应已接入' : '联调合成诊断'}）。知识观察非概率，全部问题绑定原题与作答依据。`
+              : '当前显示课程记录统计，不代表 AI 研究画像。没有证据的知识点保持“证据不足”。'}
           </Notice>
           {error && <Notice error>{error}</Notice>}
           <Panel padded>
             <div className="edu-inline justify-between mb-4">
               <h2>知识点记录</h2>
-              <span className="edu-small edu-muted">状态版本 {d.version}</span>
+              <span className="edu-small edu-muted">
+                {d.method_kind === 'research_prototype' ? '研究画像' : '状态'}版本 v{d.version}
+                {d.previous_version_id ? '（已衔接上一版本）' : ''}
+              </span>
             </div>
             {Object.keys(d.states || {}).length ? (
-              Object.entries(d.states).map(([key, value]: [string, any]) => (
-                <div className="edu-list-row" key={key}>
-                  <div>
-                    <h3>
-                      {course.knowledge_points?.find(
-                        (k: D) => k.id === key || k.code === key
-                      )?.label ||
-                        value.label ||
-                        key}
-                    </h3>
-                    <p>
-                      {value.reason ||
-                        value.summary ||
-                        '根据已生效评分形成的课程记录。'}
-                    </p>
+              Object.entries(d.states).map(([key, value]: [string, any]) => {
+                const kpMeta = course.knowledge_points?.find(
+                  (k: D) => k.id === key || k.code === key
+                )
+                const kpSummary =
+                  (kpMeta && d.concept_summaries?.[kpMeta.code]) ||
+                  d.concept_summaries?.[key]
+                return (
+                  <div className="edu-list-row" key={key}>
+                    <div>
+                      <h3>{kpMeta?.label || value.label || key}</h3>
+                      <p>
+                        {value.reason ||
+                          value.summary ||
+                          '根据已生效评分形成的课程记录。'}
+                      </p>
+                      {kpSummary?.counts && (
+                        <p className="edu-small edu-muted">
+                          观察计数：正向 {kpSummary.counts.Good || 0} · 问题{' '}
+                          {kpSummary.counts.Bad || 0} · 待定{' '}
+                          {kpSummary.counts.Unknown || 0}
+                        </p>
+                      )}
+                    </div>
+                    <Tag value={value.state || value.value || 'unknown'} />
                   </div>
-                  <Tag value={value.state || value.value || 'unknown'} />
-                </div>
-              ))
+                )
+              })
             ) : (
               <Blank
                 title="还没有足够的学习记录"
@@ -2591,6 +2604,45 @@ function LearningState({
               />
             )}
           </Panel>
+          {!!d.exposed_issues?.length && (
+            <Panel padded>
+              <h2 className="mb-4">暴露问题定位（按题溯源）</h2>
+              {d.exposed_issues.map((iss: D, idx: number) => (
+                <div
+                  className="edu-list-row"
+                  key={`${iss.evidence_id || idx}-${iss.concept_code || ''}`}
+                >
+                  <div>
+                    <h3>
+                      {iss.problem_title || 'Java 练习'} ·{' '}
+                      {course.knowledge_points?.find(
+                        (k: D) =>
+                          k.id === iss.knowledge_point_id ||
+                          k.code === iss.concept_code
+                      )?.label ||
+                        iss.concept_code ||
+                        ''}
+                    </h3>
+                    <p>{iss.issue_description}</p>
+                    <p className="edu-small edu-muted">
+                      {iss.effective_grade
+                        ? `生效成绩 ${iss.effective_grade.score} / ${iss.effective_grade.max_score} · `
+                        : ''}
+                      {iss.submission_id ? `作答编号 ${iss.submission_id}` : ''}
+                    </p>
+                  </div>
+                  <div className="edu-inline gap-2">
+                    <Tag value={iss.status || 'Unknown'} />
+                    {iss.evidence_id && (
+                      <Button onClick={() => seeEvidence(iss.evidence_id)}>
+                        查看依据
+                      </Button>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </Panel>
+          )}
           <Panel padded>
             <h2 className="mb-4">下一步学习建议</h2>
             {rec.data?.items?.length ? (

@@ -3,9 +3,9 @@
 ## 1. 概述与版本定义
 本文档定义了教育智能体项目中**研究内容二**（学生学情画像与动态时序建模）的核心数据结构、生命周期状态机、算法实现以及向下游（推荐模块 C、质量评估模块 D）和前端（S08/T11）的交付契约。
 
-- **规范版本**：`contract-v2-profiling-sequence`
-- **基线版本**：基于 `education-agent-main` 与产品说明书 V2.0
-- **测试覆盖**：200/200 项自动化测试通过
+- **规范版本**：`contract-v2.2-online-java-profiling`
+- **基线版本**：基于 `education-agent-main` 与 V2 Demo 规范（`demo/learnhouse-v2`）
+- **测试覆盖**：根回归测试 197 项（1 项条件跳过）、V2 在线画像集成测试 4/4、V2 出题集成测试 18/18、前端基准测试 4/4 全部通过
 
 ---
 
@@ -134,10 +134,29 @@
 
 ---
 
-## 7. 验证报告
-运行基线回归与本周新增测试套件（已跟踪全部 23 个 Python 测试模块）：
-```bash
-PYTHONPATH=.;tests python -m unittest test_api_client ... test_profile_persistence test_research_two ... test_workbench
-```
-- 测试结果：`Ran 197 tests in 22.603s, OK (skipped=1)`（原有 187 项基线测试全部通过 + 本周新增 `test_profile_persistence` 10 项全部通过）。
-- 专项验证：`python -m unittest tests.test_profile_persistence tests.test_research_two -v` 21/21 全部通过（0 失败，0 外部网络/模型消耗）。
+## 7. 阶段六：V2 在线 Java 作答接入与按题溯源（V2.2 交付）
+
+### 7.1 受支持题型过滤与触发路径
+- **支持边界**：当前仅面向 `type == "code_text"`、`language == "java"` 且已绑定注册知识点（如 `java.condition`）的练习作答及其生效评分（`ea.grade_revision`）；布尔选择题等非目标题型经由 `build_supported_java_evidence()` 返回 `None`，回落为安全统计记录而不伪造代码分析。
+- **可控开关隔离**：通过课程维度开关 `EA_PROFILING_FIXTURE_COURSE_ID`（离线可控演示模式）或 `EA_PROFILING_ENV_FILE`（受控私有模型执行）显式开启 `research_prototype` 路径；未配置的课程保持原 `rule_statistics` 默认行为。
+
+### 7.2 重复事件幂等与教师改分重建
+- **重复事件**：`project_grade()` 基于 `pg_advisory_xact_lock` + `trigger_event_key = 'grade:' + grade_id` 检查 `ea.profile_version`，叠加 `ea.evidence_event` 的 `ON CONFLICT (org_id, source_event_key, knowledge_point_id) DO NOTHING`，保证同次评分重放只生成唯一事件和画像版本。
+- **教师改分重建**：当 `grade['revision'] > 1` 时，`force_rebuild=True` 会脱离旧快照中的旧推断，重新从数据库中当前有效（未被 `supersedes_id` 覆盖）的 `ea.grade_revision` 集合重新构建画像，并在 `ea.profile_version` 追加 `trigger_type = 'grade_corrected'` 的新版本，确保旧误判不会继续泄露给推荐 C。
+
+### 7.3 向下游与前端暴露“哪一题暴露了什么问题”
+- **核心扩展字段**：在 `ea.profile_version.research_fields` 及 `GET /api/v1/education/courses/{course_id}/students/{student_id}/learning-state`（及 `profiling/adapter.py`）中输出：
+  - `concept_summaries`：按知识点编码归纳 `counts`（`Good`/`Bad`/`Unknown`）、`evaluation` 评价及 `evidence_ids`；
+  - `exposed_issues`：按题定位的待巩固问题列表，每条携带 `evidence_id`、`submission_id`、`binding_id`、`problem_title`、`knowledge_point_id`、`concept_code`、`status`、`issue_description`、`effective_grade`；
+  - `observations`：全量逐题观察记录（受 `evidence.read` 权限控制：缺失时 `observations` 置空且 `exposed_issues.issue_description` 脱敏）。
+- **依据回查路径**：下游及前端 S08/T11 可依据 `issue.evidence_id` 直接调用 `GET /api/v1/education/evidence/{evidence_id}/content` 核对原始题目要求、学生提交源码与生效评分历史。详细跨模块对齐协议见 `demos/learnhouse-v2/deliverables/03-demo/research-profiling-recommendation-handoff.md`。
+
+---
+
+## 8. 验证报告
+运行全量回归测试与 V2 在线画像集成测试（均严禁外部网络 socket，0 付费模型消耗）：
+- V2 在线画像集成测试：`PYTHONPATH=demos/learnhouse-v2/integration;. python -B -m unittest demos/learnhouse-v2/integration/tests/test_profiling_runner.py -v` -> `Ran 4 tests` 全部通过（含 `business_schema.json` OpenAPI `LearningStateView` 校验）。
+- V2 出题集成测试：`demos/learnhouse-v2/integration/tests/test_g*.py` -> `Ran 18 tests` 全部通过。
+- 研究二专项测试：`python -B -m unittest tests.test_profile_persistence tests.test_research_two -v` -> `Ran 21 tests` 全部通过。
+- 全仓根测试集：`python -B -m unittest discover tests` -> `Ran 197 tests OK (skipped=1)`；前端 `node tests/test_frontend.cjs` -> `4/4 pass`。
+- **WSL2（Ubuntu）单机实库与网页验收步骤**：在安装好 PostgreSQL 14（含 `pgvector`）、Redis、Node 20+、Bun、uv 与 Python 3.14.7 的本机 WSL2 中按 `README_RESEARCH_TWO.md` 第 3.2 节执行 `configure_demo.py`、`prepare_demo.py`、开启 `EA_PROFILING_FIXTURE_COURSE_ID=1` 后运行 `local_demo.py start` 与 `test_v2_demo.py`，随后在同一浏览器普通窗口（教师 A）与无痕窗口（学生 A）完成「第 1 轮暴露问题 `v1` → 第 2 轮增量 `v2` → 教师改分重建 `v3` → `查看依据` 原文回查 → `ea.profile_version` 不可变链表核验」。

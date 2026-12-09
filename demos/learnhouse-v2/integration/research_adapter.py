@@ -191,7 +191,7 @@ class ResearchAdapter:
         _require(isinstance(state, CurrentContext) and state.active, "CONTEXT_REVOKED")
         _require(state.epoch == job.epoch and state.version == job.expected_version, "STALE_CONTEXT")
 
-    def _validate(self, operation, principal, snapshot, job):
+    def _validate(self, operation, principal, snapshot, job, *, mode="preview"):
         _require(operation in SCRIPTS, "UNSUPPORTED_OPERATION")
         _require(isinstance(principal, Principal) and isinstance(snapshot, Snapshot)
                  and isinstance(job, JobContext), "TRUSTED_CONTEXT_REQUIRED")
@@ -229,13 +229,14 @@ class ResearchAdapter:
         if operation in ("profile", "update"):
             _require(1 <= len(snapshot.records) <= 5, "INVALID_RECORD_COUNT")
             _require(operation != "update" or snapshot.profile is not None, "BASE_PROFILE_REQUIRED")
+            allow_fixture = (mode == "fixture" and snapshot.source_kind == "test_fixture")
+            allowed_splits = ("train", "live", "test_fixture") if allow_fixture else (("train",) if operation == "profile" else ("train", "live"))
+            allowed_origins = (None, "historical_student_submission", "student_submission", "test_fixture") if allow_fixture else (None, "historical_student_submission", "student_submission")
             for row in snapshot.records:
                 _require(isinstance(row, dict) and row.get("student_id") == snapshot.student_id,
                          "EVIDENCE_SUBJECT_MISMATCH")
-                _require(row.get("split") in (("train",) if operation == "profile" else ("train", "live")),
-                         "INELIGIBLE_EVIDENCE")
-                _require(row.get("evidence_origin") in (None, "historical_student_submission", "student_submission"),
-                         "INELIGIBLE_EVIDENCE")
+                _require(row.get("split") in allowed_splits, "INELIGIBLE_EVIDENCE")
+                _require(row.get("evidence_origin") in allowed_origins, "INELIGIBLE_EVIDENCE")
                 _require(all(isinstance(row.get(k), str) and row[k].strip()
                              for k in ("record_id", "problem_id", "question", "program")), "INVALID_EVIDENCE")
         _require(len(json.dumps(asdict(snapshot), ensure_ascii=False).encode()) <= 2_000_000,
@@ -357,9 +358,9 @@ class ResearchAdapter:
         _require(mode in ("preview", "execute", "fixture"), "UNSUPPORTED_MODE")
         # Detach mutable nested data before hashing or writing it.
         snapshot = Snapshot.from_mapping(asdict(snapshot)) if isinstance(snapshot, Snapshot) else snapshot
-        self._validate(operation, principal, snapshot, job)
+        self._validate(operation, principal, snapshot, job, mode=mode)
         if mode == "fixture":
-            _require(self.fixture_transport and operation == "generate"
+            _require(self.fixture_transport and operation in ("generate", "profile", "update")
                      and snapshot.source_kind == "test_fixture" and authorization is None,
                      "FIXTURE_EXECUTION_FORBIDDEN")
         _require(max_calls is None or type(max_calls) is int and 1 <= max_calls <= LIMITS[operation],
@@ -405,24 +406,48 @@ class ResearchAdapter:
         except (OSError, ValueError, TypeError, KeyError):
             return self._finish(AdapterResult(job.job_id, "unknown", "ADAPTER_RESULT_UNAVAILABLE"))
 
-    def read_generation(self, principal, snapshot, job, artifact):
-        """Resolve an accepted generation reference for an authorized server caller."""
-        self._validate("generate", principal, snapshot, job)
+    def _read_verified_artifact(self, operation, principal, snapshot, job, artifact, filename, allowed_statuses):
+        """公共受控产物读取器：复验授权范围、任务状态、文件完整性及 SHA-256 摘要。"""
+        self._validate(operation, principal, snapshot, job, mode="fixture" if self.fixture_transport else "preview")
         with closing(sqlite3.connect(self.db)) as db:
-            scope = _digest([principal.course_id, principal.actor_id, "generate", job.idempotency_key])
-            row = db.execute("SELECT result FROM jobs WHERE job_id=? AND idem_scope=? AND status='needs_review'",
-                             (job.job_id, scope)).fetchone()
+            scope = _digest([principal.course_id, principal.actor_id, operation, job.idempotency_key])
+            placeholders = ",".join("?" for _ in allowed_statuses)
+            row = db.execute(
+                f"SELECT result FROM jobs WHERE job_id=? AND idem_scope=? AND status IN ({placeholders})",
+                (job.job_id, scope, *allowed_statuses),
+            ).fetchone()
         _require(row is not None and asdict(artifact) in json.loads(row[0])["artifact_refs"],
                  "ARTIFACT_MISMATCH")
-        path = self.storage / job.job_id / "output" / "generation.json"
+        path = self.storage / job.job_id / "output" / filename
         _require(path.is_file() and not path.is_symlink() and path.resolve().is_relative_to(self.storage)
                  and path.stat().st_size <= 8_000_000, "ARTIFACT_MISMATCH")
         raw = path.read_bytes()
         _require(hashlib.sha256(raw).hexdigest() == artifact.sha256, "ARTIFACT_MISMATCH")
         result = json.loads(raw)
-        _require(result.get("student_id") == snapshot.student_id, "ARTIFACT_MISMATCH")
-        self._current(principal, "generate", snapshot, job)
+        if operation == "update":
+            _require((result.get("profile") or {}).get("student_id") == snapshot.student_id, "ARTIFACT_MISMATCH")
+        else:
+            _require(result.get("student_id") == snapshot.student_id, "ARTIFACT_MISMATCH")
+        self._current(principal, operation, snapshot, job)
         return result
+
+    def read_generation(self, principal, snapshot, job, artifact):
+        """Resolve an accepted generation reference for an authorized server caller."""
+        return self._read_verified_artifact(
+            "generate", principal, snapshot, job, artifact, "generation.json", ("needs_review",)
+        )
+
+    def read_profile(self, principal, snapshot, job, artifact):
+        """读取经过受控校验的研究初始画像产物。"""
+        return self._read_verified_artifact(
+            "profile", principal, snapshot, job, artifact, "profile.json", ("completed",)
+        )
+
+    def read_update(self, principal, snapshot, job, artifact):
+        """读取经过受控校验的研究增量画像产物。"""
+        return self._read_verified_artifact(
+            "update", principal, snapshot, job, artifact, "update.json", ("completed",)
+        )
 
 
 @dataclass(frozen=True)

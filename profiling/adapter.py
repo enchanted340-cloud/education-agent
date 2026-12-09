@@ -15,6 +15,37 @@ from .evidence import is_evidence_active
 from .run_store import fingerprint
 
 
+def _extract_exposed_issues(profile: dict[str, Any], *, include_all: bool = False) -> list[dict[str, Any]]:
+    """从画像观察与有效证据中提取“在某题暴露了什么问题”的溯源列表，供下游定位与回查依据。"""
+    evidence_lookup = {
+        e.get('record_id'): e
+        for e in profile.get('evidence', [])
+        if isinstance(e, dict) and e.get('record_id') and is_evidence_active(e)
+    }
+    issues: list[dict[str, Any]] = []
+    for o in profile.get('observations', []):
+        if not isinstance(o, dict):
+            continue
+        status = o.get('status')
+        if (not include_all) and status not in ('Bad', 'Unknown'):
+            continue
+        rec_id = o.get('evidence_id')
+        ev = evidence_lookup.get(rec_id, {})
+        sub_meta = ev.get('submission') if isinstance(ev.get('submission'), dict) else {}
+        issues.append({
+            'evidence_id': ev.get('evidence_id') or rec_id,
+            'record_id': rec_id,
+            'submission_id': sub_meta.get('submission_id') or ev.get('problem_id'),
+            'problem_id': ev.get('problem_id'),
+            'concept_id': o.get('concept_id'),
+            'status': status,
+            'description': o.get('description', ''),
+            'effective_grade': deepcopy(ev.get('effective_grade')),
+            'model_id': o.get('model_id') or profile.get('model_id'),
+        })
+    return issues
+
+
 def export_profile_for_recommendation(profile, student_id, course_id=None):
     """Deliver a validated, version-tagged profile to Recommendation Module C."""
     if not isinstance(profile, dict):
@@ -47,6 +78,8 @@ def export_profile_for_recommendation(profile, student_id, course_id=None):
         }
 
     # Build delivery payload
+    exposed_issues = _extract_exposed_issues(profile)
+    all_observations = _extract_exposed_issues(profile, include_all=True)
     return {
         'status': 'active',
         'is_eligible_for_recommendation': True,
@@ -58,6 +91,8 @@ def export_profile_for_recommendation(profile, student_id, course_id=None):
         'revisions_count': len(profile.get('revisions', [])),
         'concepts': deepcopy(profile.get('concepts', {})),
         'summaries': summaries,
+        'exposed_issues': exposed_issues,
+        'observations': all_observations,
         'active_evidence_count': len([e for e in profile.get('evidence', []) if is_evidence_active(e)])
     }
 
@@ -129,15 +164,25 @@ def get_learning_state_for_s08(profile, student_id, course_id):
             label = '待评估'
 
         drawer_items = []
+        obs_by_rec = {
+            (o.get('record_id'), o.get('concept_id')): o
+            for o in _extract_exposed_issues(profile, include_all=True)
+        }
         for eid in summary.get('evidence_ids', []):
             ev = evidence_lookup.get(eid)
             if ev:
+                sub_meta = ev.get('submission') if isinstance(ev.get('submission'), dict) else {}
+                obs_item = obs_by_rec.get((eid, cid), {})
                 drawer_items.append({
+                    'evidence_id': ev.get('evidence_id') or eid,
                     'record_id': eid,
+                    'submission_id': sub_meta.get('submission_id') or ev.get('problem_id'),
                     'problem_id': ev.get('problem_id'),
                     'evidence_kind': ev.get('evidence_kind', 'code_submission'),
-                    'received_at': ev.get('submission', {}).get('received_at'),
-                    'grade_summary': ev.get('effective_grade', {}).get('score')
+                    'received_at': sub_meta.get('received_at'),
+                    'grade_summary': ev.get('effective_grade', {}).get('score'),
+                    'observation_status': obs_item.get('status'),
+                    'issue_description': obs_item.get('description'),
                 })
 
         concept_cards.append({
@@ -156,7 +201,8 @@ def get_learning_state_for_s08(profile, student_id, course_id):
         'is_active': profile.get('is_active', True),
         'profile_status': profile.get('status', 'completed'),
         'model_id': profile.get('model_id'),
-        'concept_cards': concept_cards
+        'concept_cards': concept_cards,
+        'exposed_issues': _extract_exposed_issues(profile),
     }
 
 

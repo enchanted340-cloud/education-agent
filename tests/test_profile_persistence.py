@@ -302,10 +302,12 @@ class TestProfileVersionPersistenceAndPipeline(unittest.TestCase):
             self.assertEqual(rebuilt['status'], 'reconstructed')
             self.assertEqual(rebuilt['version_record']['version'], 2)
 
-            # 验证 C/D/S08/T11 全部可读最新 v2
+            # 验证 C/D/S08/T11 全部可读最新 v2，且可指明问题定位及回查 evidence_id
             rec_after = export_profile_for_recommendation_from_store(store, 'stu_1', 'course_java', org_id='org_1')
             self.assertTrue(rec_after['is_eligible_for_recommendation'])
             self.assertEqual(rec_after['version'], 2)
+            self.assertIn('exposed_issues', rec_after)
+            self.assertIn('observations', rec_after)
 
             eval_d = export_evidence_for_evaluation_from_store(store, 'stu_1', 'course_java', org_id='org_1')
             self.assertEqual(eval_d['active_evidence_count'], 1)
@@ -314,6 +316,7 @@ class TestProfileVersionPersistenceAndPipeline(unittest.TestCase):
             s08 = get_learning_state_for_s08_from_store(store, 'stu_1', 'course_java', org_id='org_1')
             self.assertEqual(s08['version'], 2)
             self.assertTrue(s08['is_active'])
+            self.assertIn('exposed_issues', s08)
 
             t11 = get_class_learning_summary_for_t11_from_store(store, 'cls_a', ['stu_1', 'stu_2'], 'course_java', org_id='org_1')
             self.assertEqual(t11['total_authorized_students'], 2)

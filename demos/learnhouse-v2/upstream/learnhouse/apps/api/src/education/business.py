@@ -17,7 +17,7 @@ from jsonschema import Draft202012Validator, FormatChecker
 from sqlalchemy import text
 from src.education.security import require_course, allowed_class_ids, fail
 
-SCHEMAS = json.loads(Path(__file__).with_name('business_schema.json').read_text())
+SCHEMAS = json.loads(Path(__file__).with_name('business_schema.json').read_text(encoding='utf-8'))
 CHECKER = FormatChecker()
 
 
@@ -39,6 +39,30 @@ def generation_env_file():
         path = Path(configured).expanduser()
         if path.is_absolute() and path.is_file():
             return path
+
+
+def profiling_env_file():
+    configured = os.getenv('EA_PROFILING_ENV_FILE')
+    if configured:
+        path = Path(configured).expanduser()
+        if path.is_absolute() and path.is_file():
+            return path
+
+
+def profiling_fixture_enabled(course_id):
+    return os.getenv('EA_PROFILING_FIXTURE_COURSE_ID') == str(course_id)
+
+
+def _integration_dir():
+    return Path(__file__).resolve().parents[6] / 'integration'
+
+
+def _profiling_storage_dir(org_id, course_id, student_id):
+    configured = os.getenv('EA_PROFILING_STORAGE_DIR')
+    base = Path(configured).expanduser() if configured else (Path.home() / '.local' / 'state' / 'education-v2-profiling')
+    target = base / f'org-{org_id}-course-{course_id}-student-{student_id}'
+    target.mkdir(parents=True, exist_ok=True)
+    return target
 
 
 def etag(value):
@@ -199,9 +223,17 @@ async def get_course(db,actor,course_id):
     policy=await one(db,"SELECT id,rules FROM ea.policy_version WHERE course_id=:course AND org_id=:org ORDER BY version DESC,created_at DESC LIMIT 1",course=course_id,org=actor.org_id)
     bindings=(await list_bindings(db,actor,course_id))['items']
     summary = await course_summary(db,actor,c)
+    prof_status = 'unconfigured'
+    prof_reason = '研究画像未执行，当前展示有效成绩统计'
+    if profiling_env_file():
+        prof_status = 'configured_unverified'
+        prof_reason = '已配置在线研究画像模型，可对受支持 Java 作答生成研究画像'
+    elif profiling_fixture_enabled(course_id):
+        prof_status = 'verified'
+        prof_reason = '已启用在线研究画像联调（合成响应），支持 Java 代码作答分析、增量版本与改分重建'
     capabilities = [
         {'key':'course_qa','status':'unconfigured','reason':'尚未配置模型，资料阅读与笔记可用'},
-        {'key':'research_profile','status':'unconfigured','reason':'研究画像未执行，当前展示有效成绩统计'},
+        {'key':'research_profile','status':prof_status,'reason':prof_reason},
     ]
     if actor.role=='teacher' and 'content.generate' in summary['allowed_actions'] and os.getenv('EA_GENERATION_FIXTURE_COURSE_ID') == str(course_id):
         capabilities.append({'key':'generation_fixture','status':'available','reason':'合成 Java 出题联调'})
@@ -323,22 +355,107 @@ async def learning_state(db,actor,course_id,student_id):
     await course_row(db,actor,course_id,action='profile.read' if actor.role=='teacher' else None,student_id=student_id)
     if actor.role=='student' and student_id!=actor.user_id:fail('SCOPE_DENIED',403)
     p=await one(db,'SELECT * FROM ea.profile_version WHERE org_id=:org AND course_id=:course AND student_id=:student ORDER BY version DESC LIMIT 1',org=actor.org_id,course=course_id,student=student_id)
-    evidence=[]
-    if p:
-        ids=[e['evidence_id'] for e in p['evidence_manifest']]
-        for eid in ids:
-            evidence.append(await one(db,'SELECT id,knowledge_point_id,source_type,provenance,judgment_source,summary,observed_at,grade_revision_id FROM ea.evidence_event WHERE id=:id AND org_id=:org AND student_id=:student',id=eid,org=actor.org_id,student=student_id))
     access='allowed'
     if actor.role=='teacher':
         try:await require_course(db,actor,course_id,action='evidence.read',student_id=student_id)
         except HTTPException as exc:
             if exc.status_code!=403:raise
             access='restricted'
+    raw_fields = (p['research_fields'] if p else None) or {}
+    obs_list = list((raw_fields.get('observations') or {}).get('items', [])) if isinstance(raw_fields.get('observations'), dict) else []
+    issues_list = list((raw_fields.get('exposed_issues') or {}).get('items', [])) if isinstance(raw_fields.get('exposed_issues'), dict) else []
+    summaries_map = dict((raw_fields.get('concept_summaries') or {}).get('items', {})) if isinstance(raw_fields.get('concept_summaries'), dict) else {}
+    obs_by_ev = {}
+    for o in obs_list:
+        obs_by_ev.setdefault(str(o.get('evidence_id')), []).append(o)
+
+    evidence=[]
+    if p:
+        ids=[e['evidence_id'] for e in p['evidence_manifest']]
+        for eid in ids:
+            ev_row = await one(db,'SELECT id,knowledge_point_id,source_type,provenance,judgment_source,summary,observed_at,grade_revision_id FROM ea.evidence_event WHERE id=:id AND org_id=:org AND student_id=:student',id=eid,org=actor.org_id,student=student_id)
+            if ev_row is not None:
+                evidence.append(ev_row)
     for item in evidence:
-        summary=item['summary'];item['summary_text']='有效成绩 '+str(summary.get('score','—'))+' / '+str(summary.get('maximum_score','—'))+'；知识掌握状态未知'
+        summary=item['summary']
+        ev_obs = obs_by_ev.get(str(item['id']), [])
+        if ev_obs:
+            first_obs = ev_obs[0]
+            if access == 'allowed':
+                item['summary_text'] = f"有效成绩 {summary.get('score','—')} / {summary.get('maximum_score','—')} · [{first_obs.get('status','Unknown')}] {first_obs.get('description','')}"
+            else:
+                item['summary_text'] = f"有效成绩 {summary.get('score','—')} / {summary.get('maximum_score','—')} · 研究观察 [{first_obs.get('status','Unknown')}]（原文受限）"
+        else:
+            item['summary_text']='有效成绩 '+str(summary.get('score','—'))+' / '+str(summary.get('maximum_score','—'))+'；知识掌握状态未知'
+        if summary.get('submission_id'):
+            item['submission_id'] = summary['submission_id']
+        if summary.get('problem_title'):
+            item['problem_title'] = summary['problem_title']
         item['content_access']=access
+
+    # 向 API 视图裁剪安全的 ResearchField 投影（不把整包内部快照直接倾倒给前端）
+    projected_fields = {}
+    for fk, fv in raw_fields.items():
+        if fk == 'profile_snapshot_meta' or not isinstance(fv, dict):
+            continue
+        if {'status', 'source', 'method_version'} <= set(fv):
+            projected_fields[fk] = {
+                'status': fv['status'],
+                'source': fv['source'],
+                'method_version': fv['method_version'],
+                'summary': fv.get('summary'),
+            }
+
+    exposed_issues = []
+    if access == 'allowed':
+        exposed_issues = issues_list
+    else:
+        for iss in issues_list:
+            exposed_issues.append({
+                'evidence_id': iss.get('evidence_id'),
+                'submission_id': iss.get('submission_id'),
+                'binding_id': iss.get('binding_id'),
+                'problem_title': iss.get('problem_title'),
+                'knowledge_point_id': iss.get('knowledge_point_id'),
+                'concept_code': iss.get('concept_code'),
+                'status': iss.get('status'),
+                'issue_description': '该问题关联受限提交正文，需具备 evidence.read 授权后查看详细依据。',
+                'effective_grade': iss.get('effective_grade'),
+            })
+
+    method_kind = p['method_kind'] if p else None
+    cap_status = p['capability_status'] if p else 'not_connected'
+    if p and method_kind == 'research_prototype':
+        runtime_cap = 'verified' if profiling_fixture_enabled(course_id) or profiling_env_file() else 'configured_unverified'
+        res_status = 'stale' if p['trigger_type'] == 'grade_corrected' and not p.get('research_fields') else 'current'
+    else:
+        runtime_cap = 'configured_unverified' if profiling_env_file() else 'unconfigured'
+        res_status = 'stale' if p and p['trigger_type'] == 'grade_corrected' else 'not_connected'
+
     stats=await rows(db,'SELECT g.id, e.score,e.maximum_score,e.source FROM ea.grade_revision g JOIN ea.evaluation e ON e.id=g.evaluation_id WHERE g.org_id=:org AND g.course_id=:course AND g.student_id=:student AND NOT EXISTS (SELECT 1 FROM ea.grade_revision next WHERE next.supersedes_id=g.id)',org=actor.org_id,course=course_id,student=student_id)
-    return clean({'course_id':course_id,'student_id':student_id,'profile_version_id':p['id'] if p else None,'version':p['version'] if p else 0,'method_kind':'rule_statistics' if p else None,'capability_status':'not_connected','runtime_capability_status':'unconfigured','update_status':'ready' if p else 'not_started','states':p['states'] if p else {},'research_fields':{},'evidence':evidence,'statistics':{'effective_results':len(stats),'score_sum':sum(float(s['score']) for s in stats),'maximum_sum':sum(float(s['maximum_score']) for s in stats),'description':'有效成绩的确定性统计，不是知识掌握概率'},'research_status':'stale' if p and p['trigger_type']=='grade_corrected' else 'not_connected','etag':etag(p['version'] if p else 0),'trigger_type':p['trigger_type'] if p else None,'trigger_event_key':p['trigger_event_key'] if p else None,'trigger_grade_id':p['trigger_grade_id'] if p else None})
+    return clean({
+        'course_id':course_id,
+        'student_id':student_id,
+        'profile_version_id':p['id'] if p else None,
+        'version':p['version'] if p else 0,
+        'previous_version_id':p['previous_version_id'] if p else None,
+        'method_kind':method_kind,
+        'capability_status':cap_status,
+        'runtime_capability_status':runtime_cap,
+        'update_status':'ready' if p else 'not_started',
+        'states':p['states'] if p else {},
+        'research_fields':projected_fields,
+        'concept_summaries':summaries_map,
+        'exposed_issues':exposed_issues,
+        'observations':obs_list if access == 'allowed' else [],
+        'evidence':evidence,
+        'statistics':{'effective_results':len(stats),'score_sum':sum(float(s['score']) for s in stats),'maximum_sum':sum(float(s['maximum_score']) for s in stats),'description':'有效成绩的确定性统计，不是知识掌握概率'},
+        'research_status':res_status,
+        'etag':etag(p['version'] if p else 0),
+        'trigger_type':p['trigger_type'] if p else None,
+        'trigger_event_key':p['trigger_event_key'] if p else None,
+        'trigger_grade_id':p['trigger_grade_id'] if p else None,
+    })
 
 
 async def recommendations(db,actor,course_id,student_id):
@@ -357,28 +474,184 @@ async def recommendations(db,actor,course_id,student_id):
 
 
 async def project_grade(db,actor,submission,grade):
-    """Append a deterministic evidence projection in the grade transaction."""
+    """Append an immutable evidence projection and optionally execute online research profiling in the grade transaction."""
+    import sys
     course=submission['course_id'];student=submission['student_id'];org=actor.org_id
     await execute(db,'SELECT pg_advisory_xact_lock(hashtextextended(:key,0))',key=f'profile:{org}:{course}:{student}')
-    version=must(await one(db,'SELECT content FROM ea.resource_version WHERE id=:id',id=submission['resource_version_id']))
+
+    # 幂等守卫：同一评分事件键已产出画像版本时不再重复追加或调模型
+    event_key = 'grade:' + str(grade['id'])
+    existing_profile = await one(
+        db,
+        'SELECT id FROM ea.profile_version WHERE org_id=:org AND course_id=:course AND student_id=:student AND trigger_event_key=:key LIMIT 1',
+        org=org,
+        course=course,
+        student=student,
+        key=event_key,
+    )
+    if existing_profile is not None:
+        return
+
+    version=must(await one(db,'SELECT id,resource_id,version,content FROM ea.resource_version WHERE id=:id',id=submission['resource_version_id']))
+    binding_meta = await one(db,"SELECT b.id, COALESCE(b.rules_snapshot->>'title', a.title) title FROM ea.assignment_binding b JOIN public.assignment a ON a.id=b.assignment_id WHERE b.id=:id",id=submission.get('binding_id'))
+    problem_title = (binding_meta['title'] if binding_meta else None) or version['content'].get('title') or 'Java 练习'
     kps=version['content'].get('knowledge_point_ids',[])
     evaluation=must(await one(db,'SELECT source,score,maximum_score FROM ea.evaluation WHERE id=:id',id=grade['evaluation_id']))
     for kp in kps:
-        await execute(db,"INSERT INTO ea.evidence_event(org_id,course_id,student_id,knowledge_point_id,grade_revision_id,source_type,provenance,judgment_source,source_event_key,summary,observed_at) VALUES(:org,:course,:student,:kp,:grade,'effective_grade',:prov,:source,:key,CAST(:summary AS jsonb),now())",org=org,course=course,student=student,kp=kp,grade=grade['id'],prov=submission['provenance'],source=evaluation['source'],key='grade:'+str(grade['id']),summary=canonical({'score':evaluation['score'],'maximum_score':evaluation['maximum_score'],'kind':'effective_result','mastery':'unknown'}))
-    ev=await rows(db,'SELECT e.id,e.knowledge_point_id FROM ea.evidence_event e JOIN ea.grade_revision g ON g.id=e.grade_revision_id WHERE e.org_id=:org AND e.course_id=:course AND e.student_id=:student AND NOT EXISTS (SELECT 1 FROM ea.grade_revision next WHERE next.supersedes_id=g.id) ORDER BY e.created_at',org=org,course=course,student=student)
-    states={}
-    for e in ev:
-        key=str(e['knowledge_point_id']);states.setdefault(key,{'state':'unknown','evidence_ids':[],'reason':'当前仅汇总有效成绩，不据此推断研究掌握状态'})['evidence_ids'].append(str(e['id']))
-    previous=await one(db,'SELECT id,version FROM ea.profile_version WHERE org_id=:org AND course_id=:course AND student_id=:student ORDER BY version DESC LIMIT 1 FOR UPDATE',org=org,course=course,student=student)
+        await execute(
+            db,
+            "INSERT INTO ea.evidence_event(org_id,course_id,student_id,knowledge_point_id,grade_revision_id,source_type,provenance,judgment_source,source_event_key,summary,observed_at) VALUES(:org,:course,:student,:kp,:grade,'effective_grade',:prov,:source,:key,CAST(:summary AS jsonb),now()) ON CONFLICT (org_id,source_event_key,knowledge_point_id) DO NOTHING",
+            org=org,
+            course=course,
+            student=student,
+            kp=kp,
+            grade=grade['id'],
+            prov=submission['provenance'],
+            source=evaluation['source'],
+            key=event_key,
+            summary=canonical({
+                'score':evaluation['score'],
+                'maximum_score':evaluation['maximum_score'],
+                'kind':'effective_result',
+                'mastery':'unknown',
+                'submission_id':str(submission['id']),
+                'binding_id':str(submission.get('binding_id')) if submission.get('binding_id') else None,
+                'problem_title':problem_title,
+            }),
+        )
+
+    ev=await rows(db,'SELECT e.id,e.knowledge_point_id,e.grade_revision_id,e.observed_at,g.submission_id,g.evaluation_id,g.revision,g.effective_at grade_effective_at FROM ea.evidence_event e JOIN ea.grade_revision g ON g.id=e.grade_revision_id WHERE e.org_id=:org AND e.course_id=:course AND e.student_id=:student AND NOT EXISTS (SELECT 1 FROM ea.grade_revision next WHERE next.supersedes_id=g.id) ORDER BY e.created_at',org=org,course=course,student=student)
+    previous=await one(db,'SELECT id,version,method_kind,research_fields FROM ea.profile_version WHERE org_id=:org AND course_id=:course AND student_id=:student ORDER BY version DESC LIMIT 1 FOR UPDATE',org=org,course=course,student=student)
+
+    # 判断是否启用了在线研究画像（fixture 联调或已配置私有模型 env_file）
+    fixture_on = profiling_fixture_enabled(course)
+    env_file = profiling_env_file()
+    research_proj = None
+    if (fixture_on or env_file) and ev:
+        integ = str(_integration_dir())
+        if integ not in sys.path:
+            sys.path.append(integ)
+        from profiling_runner import build_supported_java_evidence, run_fixture_profiling, run_real_profiling, ProfilingRunnerError
+        kp_rows = await rows(db,'SELECT id,code FROM ea.knowledge_point WHERE course_id=:course AND org_id=:org',course=course,org=org)
+        kp_uuid_to_code = {str(r['id']): r['code'] for r in kp_rows}
+        code_to_uuid = {r['code']: str(r['id']) for r in kp_rows}
+
+        # 先检查本次提交本身是否为受支持的 Java 代码作答
+        current_ev_id = next(
+            (str(e['id']) for e in reversed(ev) if str(e['submission_id']) == str(submission['id'])),
+            str(ev[-1]['id']),
+        )
+        current_java = build_supported_java_evidence(
+            evidence_id=current_ev_id,
+            submission_row=submission,
+            resource_version_row=version,
+            grade_revision_row=grade,
+            evaluation_row=evaluation,
+            kp_uuid_to_code=kp_uuid_to_code,
+            problem_title=problem_title,
+            binding_id=submission.get('binding_id'),
+        )
+        if current_java is not None:
+            java_evidences = []
+            seen_sub_ids = set()
+            for e_row in ev:
+                sub_id = str(e_row['submission_id'])
+                if sub_id in seen_sub_ids:
+                    continue
+                seen_sub_ids.add(sub_id)
+                if sub_id == str(submission['id']):
+                    java_evidences.append(current_java)
+                    continue
+                s_row = await one(db,'SELECT s.*, a.binding_id, a.resource_version_id FROM ea.submission s JOIN ea.attempt a ON a.id=s.attempt_id WHERE s.id=:id',id=sub_id)
+                rv_row = await one(db,'SELECT id,resource_id,version,content FROM ea.resource_version WHERE id=:id',id=s_row['resource_version_id']) if s_row else None
+                eval_row = await one(db,'SELECT source,score,maximum_score FROM ea.evaluation WHERE id=:id',id=e_row['evaluation_id'])
+                g_row = {'id': e_row['grade_revision_id'], 'revision': e_row['revision'], 'effective_at': e_row['grade_effective_at']}
+                b_row = await one(db,"SELECT COALESCE(b.rules_snapshot->>'title', a.title) title FROM ea.assignment_binding b JOIN public.assignment a ON a.id=b.assignment_id WHERE b.id=:id",id=s_row['binding_id']) if s_row else None
+                if s_row and rv_row and eval_row:
+                    built_ev = build_supported_java_evidence(
+                        evidence_id=str(e_row['id']),
+                        submission_row=s_row,
+                        resource_version_row=rv_row,
+                        grade_revision_row=g_row,
+                        evaluation_row=eval_row,
+                        kp_uuid_to_code=kp_uuid_to_code,
+                        problem_title=(b_row['title'] if b_row else '') or '',
+                        binding_id=s_row['binding_id'],
+                    )
+                    if built_ev is not None:
+                        java_evidences.append(built_ev)
+
+            if java_evidences:
+                base_snapshot = None
+                if previous and previous['method_kind'] == 'research_prototype':
+                    meta_node = (previous.get('research_fields') or {}).get('profile_snapshot_meta')
+                    if isinstance(meta_node, dict):
+                        base_snapshot = meta_node.get('snapshot')
+                storage_dir = _profiling_storage_dir(org, course, student)
+                worker_student = f'v2-{org}-{student}'
+                used_codes = {code for item in java_evidences for code in item.concept_codes}
+                scoped_code_to_uuid = {c: code_to_uuid[c] for c in used_codes if c in code_to_uuid}
+                try:
+                    if env_file:
+                        research_proj = run_real_profiling(
+                            storage_dir,
+                            lambda: True,
+                            actor_id=str(actor.service_id),
+                            course_id=str(course),
+                            worker_student_id=worker_student,
+                            job_id=f'prof-{grade["id"]}',
+                            evidences=java_evidences,
+                            latest_evidence=current_java,
+                            code_to_uuid=scoped_code_to_uuid,
+                            env_file=env_file,
+                            base_snapshot=base_snapshot,
+                            force_rebuild=grade['revision'] > 1,
+                        )
+                    else:
+                        research_proj = run_fixture_profiling(
+                            storage_dir,
+                            lambda: True,
+                            actor_id=str(actor.service_id),
+                            course_id=str(course),
+                            worker_student_id=worker_student,
+                            job_id=f'prof-{grade["id"]}',
+                            evidences=java_evidences,
+                            latest_evidence=current_java,
+                            code_to_uuid=scoped_code_to_uuid,
+                            base_snapshot=base_snapshot,
+                            force_rebuild=grade['revision'] > 1,
+                        )
+                except ProfilingRunnerError:
+                    research_proj = None
+
     task=str(uuid4());profile=str(uuid4());manifest=[{'evidence_id':str(e['id'])} for e in ev]
-    await execute(db,"INSERT INTO ea.task_run(id,org_id,course_id,requested_by,operation,idempotency_key,input_hash,input_refs,result_refs,status,attempt_count,max_attempts,completed_at) VALUES(:id,:org,:course,:actor,'projection',:key,:hash,CAST(:input AS jsonb),CAST(:result AS jsonb),'succeeded',1,1,now())",id=task,org=org,course=course,actor=actor.service_id,key='grade:'+str(grade['id']),hash=digest(manifest),input=canonical({'grade_revision_id':grade['id'],'processing':'synchronous'}),result=canonical({'profile_version_id':profile}))
-    await execute(db,"INSERT INTO ea.profile_version(id,org_id,course_id,student_id,version,previous_version_id,trigger_type,trigger_event_key,trigger_grade_id,task_id,method_kind,capability_status,method_version,provenance,evidence_manifest,states,input_hash) VALUES(:id,:org,:course,:student,:version,:previous,:trigger,:key,:grade,:task,'rule_statistics','not_connected','effective-grade-statistics-v1',:prov,CAST(:evidence AS jsonb),CAST(:states AS jsonb),:hash)",id=profile,org=org,course=course,student=student,version=previous['version']+1 if previous else 1,previous=previous['id'] if previous else None,trigger='grade_corrected' if grade['revision']>1 else 'grade_effective',key='grade:'+str(grade['id']),grade=grade['id'],task=task,prov=submission['provenance'],evidence=canonical(manifest),states=canonical(states),hash=digest(manifest))
+    if research_proj is not None:
+        states = research_proj.states
+        method_kind = research_proj.method_kind
+        cap_status = research_proj.capability_status
+        method_version = research_proj.method_version
+        prof_provenance = research_proj.provenance
+        research_fields_json = canonical(research_proj.research_fields)
+        task_op = 'recompute' if grade['revision'] > 1 else 'profile_update'
+    else:
+        states={}
+        for e in ev:
+            key=str(e['knowledge_point_id']);states.setdefault(key,{'state':'unknown','evidence_ids':[],'reason':'当前仅汇总有效成绩，不据此推断研究掌握状态'})['evidence_ids'].append(str(e['id']))
+        method_kind = 'rule_statistics'
+        cap_status = 'not_connected'
+        method_version = 'effective-grade-statistics-v1'
+        prof_provenance = submission['provenance']
+        research_fields_json = '{}'
+        task_op = 'projection'
+
+    await execute(db,"INSERT INTO ea.task_run(id,org_id,course_id,requested_by,operation,idempotency_key,input_hash,input_refs,result_refs,status,attempt_count,max_attempts,completed_at) VALUES(:id,:org,:course,:actor,:op,:key,:hash,CAST(:input AS jsonb),CAST(:result AS jsonb),'succeeded',1,1,now())",id=task,org=org,course=course,actor=actor.service_id,op=task_op,key=event_key,hash=digest(manifest),input=canonical({'grade_revision_id':grade['id'],'method_kind':method_kind}),result=canonical({'profile_version_id':profile}))
+    await execute(db,"INSERT INTO ea.profile_version(id,org_id,course_id,student_id,version,previous_version_id,trigger_type,trigger_event_key,trigger_grade_id,task_id,method_kind,capability_status,method_version,provenance,evidence_manifest,states,research_fields,input_hash) VALUES(:id,:org,:course,:student,:version,:previous,:trigger,:key,:grade,:task,:mk,:cs,:mv,:prov,CAST(:evidence AS jsonb),CAST(:states AS jsonb),CAST(:rf AS jsonb),:hash)",id=profile,org=org,course=course,student=student,version=previous['version']+1 if previous else 1,previous=previous['id'] if previous else None,trigger='grade_corrected' if grade['revision']>1 else 'grade_effective',key=event_key,grade=grade['id'],task=task,mk=method_kind,cs=cap_status,mv=method_version,prov=prof_provenance,evidence=canonical(manifest),states=canonical(states),rf=research_fields_json,hash=digest({'manifest':manifest,'states':states,'method':method_version}))
     next_binding=await one(db,"SELECT b.id,r.id recipient_id FROM ea.assignment_binding b JOIN ea.assignment_recipient r ON r.binding_id=b.id WHERE b.org_id=:org AND b.course_id=:course AND r.student_id=:student AND b.status='assigned' AND b.due_at>now() AND NOT EXISTS(SELECT 1 FROM ea.attempt a JOIN ea.submission s ON s.attempt_id=a.id WHERE a.recipient_id=r.id) ORDER BY b.due_at,b.created_at LIMIT 1",org=org,course=course,student=student)
     rec=str(uuid4());can_recommend=bool(next_binding and ev)
-    await execute(db,"INSERT INTO ea.recommendation_version(id,org_id,course_id,student_id,profile_version_id,method_version,task_id,provenance,state,reason) VALUES(:id,:org,:course,:student,:profile,'course-deadline-rule-v1',:task,:prov,:state,:reason)",id=rec,org=org,course=course,student=student,profile=profile,task=task,prov=submission['provenance'],state='ready' if can_recommend else 'no_content',reason='按课程待交任务及截止时间排序；此为课程规则，不是正式B推荐' if can_recommend else '当前没有新的待交任务，可查看反馈或申请订正')
+    await execute(db,"INSERT INTO ea.recommendation_version(id,org_id,course_id,student_id,profile_version_id,method_version,task_id,provenance,state,reason) VALUES(:id,:org,:course,:student,:profile,'course-deadline-rule-v1',:task,:prov,:state,:reason)",id=rec,org=org,course=course,student=student,profile=profile,task=task,prov=prof_provenance,state='ready' if can_recommend else 'no_content',reason='按课程待交任务及截止时间排序；此为课程规则，不是正式B推荐' if can_recommend else '当前没有新的待交任务，可查看反馈或申请订正')
     if can_recommend:
         await execute(db,'INSERT INTO ea.recommendation_item(org_id,course_id,student_id,recommendation_version_id,rank,knowledge_point_id,evidence_id,binding_id,recipient_id,reason) VALUES(:org,:course,:student,:rec,1,:kp,:ev,:binding,:recipient,:reason)',org=org,course=course,student=student,rec=rec,kp=ev[-1]['knowledge_point_id'],ev=ev[-1]['id'],binding=next_binding['id'],recipient=next_binding['recipient_id'],reason='继续完成当前课程最早截止的未提交任务')
-    await execute(db,"INSERT INTO ea.outbox_event(org_id,course_id,event_type,aggregate_type,aggregate_id,deduplication_key,payload,published_at) VALUES(:org,:course,'grade.projected','grade_revision',:grade,:key,CAST(:payload AS jsonb),now())",org=org,course=course,grade=grade['id'],key=str(grade['id']),payload=canonical({'grade_revision_id':grade['id'],'profile_version_id':profile,'recommendation_version_id':rec,'processing':'synchronous'}))
+    await execute(db,"INSERT INTO ea.outbox_event(org_id,course_id,event_type,aggregate_type,aggregate_id,deduplication_key,payload,published_at) VALUES(:org,:course,'grade.projected','grade_revision',:grade,:key,CAST(:payload AS jsonb),now())",org=org,course=course,grade=grade['id'],key=str(grade['id']),payload=canonical({'grade_revision_id':grade['id'],'profile_version_id':profile,'method_kind':method_kind,'recommendation_version_id':rec,'processing':'synchronous'}))
 
 
 async def add_grade(db,actor,s,evaluation_id,reason,expected,supersedes,service=False):
